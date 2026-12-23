@@ -1,94 +1,169 @@
+import os
+import math
 import torch
+import torch.nn as nn
 import torch.nn.functional as F
-import torch_geometric.transforms as T
 from torch_geometric.data import HeteroData
 from torch_geometric.nn import SAGEConv, to_hetero
+from neo4j import GraphDatabase
+from dotenv import load_dotenv
 
-# For reproducible random numbers every time you run this
-torch.manual_seed(42)
+load_dotenv()
 
-# ==========================================
-# 1. BUILD THE MINI GRAPH (HeteroData)
-# ==========================================
-data = HeteroData()
+NEO4J_URI = os.getenv("NEO4J_URI", "bolt://localhost:7687")
+NEO4J_USER = os.getenv("NEO4J_USER", "neo4j")
+NEO4J_PASSWORD = os.getenv("NEO4J_PASSWORD", "password")
 
-# Node feature tables (placeholders — we'll swap in Neo4j data next!)
-data['politician'].x = torch.randn(53, 3)   # e.g., [money_raised, is_dem, is_incumbent]
-data['district'].x   = torch.randn(50, 2)   # e.g., [median_income, population]
-data['donor'].x      = torch.randn(4, 1)    # e.g., [total_donated]
 
-# Target labels: fake vote_share between 0.0 and 1.0 (shape: [53, 1])
-data['politician'].y = torch.rand(53, 1)
+# 1. Load Graph from Neo4j
+def load_graph_from_neo4j():
+    driver = GraphDatabase.driver(NEO4J_URI, auth=(NEO4J_USER, NEO4J_PASSWORD))
+    with driver.session() as session:
+        pols = session.run("""
+            MATCH (p:Politician)
+            RETURN elementId(p) AS id, p.party AS party, p.office AS office
+        """).data()
 
-# Edges: row 0 = source node index, row 1 = destination node index
-data['politician', 'ran_in', 'district'].edge_index = torch.stack([
-    torch.arange(53),                       # politician 0..52
-    torch.randint(0, 50, (53,))             # connected to district 0..49
-])
+        dists = session.run("""
+            MATCH (d:District)
+            RETURN elementId(d) AS id,
+                   coalesce(d.median_income, 70000.0) AS income,
+                   coalesce(d.hist_dem_lean, 0.5) AS dem_lean,
+                   coalesce(d.hist_rep_lean, 0.5) AS rep_lean
+        """).data()
 
-data['donor', 'funded', 'politician'].edge_index = torch.tensor([
-    [0, 0, 1, 2, 3],                        # 4 donors -> 5 FUNDED edges
-    [1, 4, 12, 27, 40]                      # politician indices
-], dtype=torch.long)
+        edges = session.run("""
+            MATCH (p:Politician)-[r:RAN_IN]->(d:District)
+            WHERE r.vote_share IS NOT NULL
+            RETURN elementId(p) AS src,
+                   elementId(d) AS dst,
+                   coalesce(r.receipts, 0.0) AS receipts,
+                   coalesce(r.total_spent, 0.0) AS spent,
+                   r.vote_share AS vote_share
+        """).data()
+    driver.close()
 
-# Make edges two-way so messages flow back AND forth between nodes
-data = T.ToUndirected()(data)
+    pol_map = {row["id"]: i for i, row in enumerate(pols)}
+    dist_map = {row["id"]: i for i, row in enumerate(dists)}
 
-# ==========================================
-# 2. CREATE A 70 / 30 TRAIN-TEST SPLIT
-# ==========================================
-num_pols = data['politician'].x.size(0)     # 53
-perm = torch.randperm(num_pols)             # Shuffle indices 0..52
-split = int(0.7 * num_pols)                 # 37 train, 16 test
+    # Politician features (4): [is_dem, is_rep, is_senate, is_pres]
+    pol_x = []
+    for p in pols:
+        party = (p["party"] or "").upper()
+        office = (p["office"] or "Senate").lower()
+        pol_x.append([
+            1.0 if party in ("DEM", "DEMOCRAT") else 0.0,
+            1.0 if party in ("REP", "REPUBLICAN") else 0.0,
+            1.0 if office == "senate" else 0.0,
+            1.0 if office == "president" else 0.0,
+        ])
 
-train_mask = torch.zeros(num_pols, dtype=torch.bool)
-test_mask  = torch.zeros(num_pols, dtype=torch.bool)
-train_mask[perm[:split]] = True
-test_mask[perm[split:]]  = True
+    # District features (3): [norm_income, hist_dem_lean, hist_rep_lean]
+    max_income = max((d["income"] for d in dists), default=100000.0) or 100000.0
+    dist_x = [
+        [d["income"] / max_income, d["dem_lean"], d["rep_lean"]]
+        for d in dists
+    ]
 
-data['politician'].train_mask = train_mask
-data['politician'].test_mask  = test_mask
+    # Edges + Money features (2): [log1p(receipts), log1p(spent)]
+    src_idx, dst_idx, edge_money, y = [], [], [], []
+    for e in edges:
+        if e["src"] in pol_map and e["dst"] in dist_map:
+            src_idx.append(pol_map[e["src"]])
+            dst_idx.append(dist_map[e["dst"]])
+            edge_money.append([
+                math.log1p(max(0.0, float(e["receipts"]))) / 25.0,
+                math.log1p(max(0.0, float(e["spent"]))) / 25.0,
+            ])
+            y.append(float(e["vote_share"]))
 
-# ==========================================
-# 3. DEFINE THE 2-LAYER GNN MODEL
-# ==========================================
-class GNN(torch.nn.Module):
-    def __init__(self, hidden_channels, out_channels):
+    data = HeteroData()
+    data["politician"].x = torch.tensor(pol_x, dtype=torch.float)
+    data["district"].x = torch.tensor(dist_x, dtype=torch.float)
+
+    edge_index = torch.tensor([src_idx, dst_idx], dtype=torch.long)
+    data["politician", "ran_in", "district"].edge_index = edge_index
+    data["politician", "ran_in", "district"].edge_attr = torch.tensor(edge_money, dtype=torch.float)
+    data["politician", "ran_in", "district"].y = torch.tensor(y, dtype=torch.float)
+
+    # Reverse edges so message passing flows both ways
+    data["district", "rev_ran_in", "politician"].edge_index = edge_index.flip(0)
+
+    return data, max_income
+
+
+# 2. Define the 2-Layer GraphSAGE Encoder + 130->32->1 Sigmoid Decoder
+class GNNEncoder(nn.Module):
+    def __init__(self, hidden_channels=64):
         super().__init__()
-        # (-1, -1) lets PyG auto-detect each node type's column count
         self.conv1 = SAGEConv((-1, -1), hidden_channels)
-        self.conv2 = SAGEConv((-1, -1), out_channels)
+        self.conv2 = SAGEConv((-1, -1), hidden_channels)
 
     def forward(self, x, edge_index):
-        x = self.conv1(x, edge_index).relu()  # Layer 1: weighted sum + ReLU
-        x = self.conv2(x, edge_index)         # Layer 2: final vote_share guess
+        x = F.relu(self.conv1(x, edge_index))
+        x = F.dropout(x, p=0.2, training=self.training)
+        x = F.relu(self.conv2(x, edge_index))
         return x
 
-model = GNN(hidden_channels=8, out_channels=1)
-# Convert the single GNN blueprint to handle all node & edge types
-model = to_hetero(model, data.metadata(), aggr='sum')
 
-# ==========================================
-# 4. OPTIMIZER & TRAINING LOOP
-# ==========================================
-optimizer = torch.optim.Adam(model.parameters(), lr=0.01)
+class ElectionGNN(nn.Module):
+    def __init__(self, metadata, hidden_channels=64):
+        super().__init__()
+        self.encoder = to_hetero(GNNEncoder(hidden_channels), metadata, aggr="sum")
+        # 64 (politician) + 64 (district) + 2 (money) = 130
+        self.decoder = nn.Sequential(
+            nn.Linear(hidden_channels * 2 + 2, 32),
+            nn.ReLU(),
+            nn.Linear(32, 1),
+            nn.Sigmoid(),
+        )
 
-for epoch in range(1, 101):
-    # --- TRAINING ---
-    model.train()
-    optimizer.zero_grad()
+    def forward(self, x_dict, edge_index_dict, edge_label_index, edge_money):
+        z_dict = self.encoder(x_dict, edge_index_dict)
+        pol_emb = z_dict["politician"][edge_label_index[0]]
+        dist_emb = z_dict["district"][edge_label_index[1]]
+        combined = torch.cat([pol_emb, dist_emb, edge_money], dim=-1)
+        return self.decoder(combined).squeeze(-1)
 
-    out = model(data.x_dict, data.edge_index_dict)['politician']  # All 53 guesses
 
-    # Only compute loss on the 37 TRAINING politicians
-    train_loss = F.mse_loss(out[train_mask], data['politician'].y[train_mask])
-    train_loss.backward()   # Calculate gradients
-    optimizer.step()        # Update weights
+# 3. Train & Save
+def train():
+    data, max_income = load_graph_from_neo4j()
+    edge_index = data["politician", "ran_in", "district"].edge_index
+    edge_money = data["politician", "ran_in", "district"].edge_attr
+    y = data["politician", "ran_in", "district"].y
 
-    # --- TESTING (No weight updates!) ---
-    if epoch % 10 == 0:
-        model.eval()
-        with torch.no_grad():
-            preds = model(data.x_dict, data.edge_index_dict)['politician']
-            test_loss = F.mse_loss(preds[test_mask], data['politician'].y[test_mask])
-        print(f"Epoch {epoch:3d} | Train Loss: {train_loss.item():.4f} | Test Loss: {test_loss.item():.4f}")
+    # 80/20 Train/Val split
+    num_edges = y.size(0)
+    perm = torch.randperm(num_edges)
+    split = int(0.8 * num_edges)
+    train_idx, val_idx = perm[:split], perm[split:]
+
+    model = ElectionGNN(data.metadata(), hidden_channels=64)
+    optimizer = torch.optim.Adam(model.parameters(), lr=0.005, weight_decay=1e-4)
+    loss_fn = nn.MSELoss()
+
+    for epoch in range(1, 201):
+        model.train()
+        optimizer.zero_grad()
+        preds = model(data.x_dict, data.edge_index_dict, edge_index[:, train_idx], edge_money[train_idx])
+        loss = loss_fn(preds, y[train_idx])
+        loss.backward()
+        optimizer.step()
+
+        if epoch % 25 == 0 or epoch == 1:
+            model.eval()
+            with torch.no_grad():
+                val_preds = model(data.x_dict, data.edge_index_dict, edge_index[:, val_idx], edge_money[val_idx])
+                val_mae = torch.mean(torch.abs(val_preds - y[val_idx])).item() * 100
+            print(f"Epoch {epoch:3d} | Train MSE: {loss.item():.4f} | Val MAE: {val_mae:.2f}% vote share")
+
+    torch.save({
+        "model_state_dict": model.state_dict(),
+        "max_income": max_income,
+    }, "model.pt")
+    print("Saved trained model to model.pt")
+
+
+if __name__ == "__main__":
+    train()
