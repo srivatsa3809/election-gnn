@@ -1,4 +1,6 @@
+import csv
 import os
+import re
 import requests
 from dotenv import load_dotenv
 from neo4j import GraphDatabase
@@ -10,7 +12,6 @@ CENSUS_KEY = os.getenv("CENSUS_API_KEY")
 NEO4J_URI = os.getenv("NEO4J_URI")
 NEO4J_AUTH = (os.getenv("NEO4J_USERNAME"), os.getenv("NEO4J_PASSWORD"))
 
-# Quick lookup: 2-letter state code -> FIPS code (matches Census API)
 STATE_TO_FIPS = {
     "AL": "01", "AK": "02", "AZ": "04", "AR": "05", "CA": "06", "CO": "08",
     "CT": "09", "DE": "10", "FL": "12", "GA": "13", "HI": "15", "ID": "16",
@@ -31,13 +32,7 @@ def fetch_census_states():
     params = {"get": "NAME,B19013_001E", "for": f"state:{fips_list}", "key": CENSUS_KEY}
     res = requests.get(url, params=params, timeout=15)
     res.raise_for_status()
-
-    try:
-        data = res.json()
-    except ValueError:
-        print("Non-JSON response from Census API:")
-        print(res.text[:500])
-        raise
+    data = res.json()
 
     rows = []
     for name, income, fips in data[1:]:
@@ -79,9 +74,53 @@ def fetch_fec_senate(cycle=2024, limit=50):
     return rows
 
 
+def load_senate_vote_shares(csv_path="data/1976-2024-senate-state.csv", year=2024):
+    """Returns dict mapping (geoid, LAST_NAME) -> vote_share (0.0 to 1.0)."""
+    lookup = {}
+    with open(csv_path, newline="", encoding="utf-8") as f:
+        for row in csv.DictReader(f):
+            if row["year"] != str(year):
+                continue
+            if row["stage"].strip().lower() != "gen":
+                continue
+            if row["writein"].strip().lower() == "true":
+                continue
+
+            total = float(row["totalvotes"] or 0)
+            votes = float(row["candidatevotes"] or 0)
+            if total <= 0:
+                continue
+
+            geoid = row["state_fips"].zfill(2)
+            parts = re.sub(r"[^A-Z\s]", "", row["candidate"].upper()).split()
+            parts = [p for p in parts if p not in {"JR", "SR", "II", "III", "IV"}]
+            if not parts:
+                continue
+            last_name = parts[-1]
+
+            key = (geoid, last_name)
+            lookup[key] = max(lookup.get(key, 0.0), votes / total)
+    return lookup
+
+
+def attach_vote_shares(candidates, vote_lookup):
+    """Matches FEC candidates to CSV vote_share via (geoid, LAST_NAME)."""
+    matched = 0
+    for c in candidates:
+        last_part = c["name"].upper().split(",")[0]
+        last_name = re.sub(r"[^A-Z\s]", "", last_part).strip().split()[-1]
+        share = vote_lookup.get((c["geoid"], last_name))
+        c["vote_share"] = share
+        if share is not None:
+            matched += 1
+        else:
+            print(f"  [unmatched] {c['name']} ({c['state']})")
+    print(f"Matched {matched}/{len(candidates)} candidates to real 2024 vote_share.")
+    return candidates
+
+
 def load_into_neo4j(driver, states, candidates):
     with driver.session() as session:
-        # 1. Load States (Districts)
         session.run("""
             UNWIND $rows AS row
             MERGE (g:District {geoid: row.geoid})
@@ -90,7 +129,6 @@ def load_into_neo4j(driver, states, candidates):
                 g.level = 'state'
         """, rows=states)
 
-        # 2. Load Politicians & link them to their State
         session.run("""
             UNWIND $rows AS row
             MERGE (p:Politician {id: row.id})
@@ -101,7 +139,8 @@ def load_into_neo4j(driver, states, candidates):
             MATCH (g:District {geoid: row.geoid})
             MERGE (p)-[r:RAN_IN {cycle: row.cycle}]->(g)
             SET r.receipts = row.receipts,
-                r.total_spent = row.disbursements
+                r.total_spent = row.disbursements,
+                r.vote_share = row.vote_share
         """, rows=candidates)
 
     print(f"Loaded {len(states)} states and {len(candidates)} real 2024 Senate candidates into Neo4j!")
@@ -110,6 +149,9 @@ def load_into_neo4j(driver, states, candidates):
 if __name__ == "__main__":
     states = fetch_census_states()
     candidates = fetch_fec_senate(cycle=2024, limit=50)
+    vote_lookup = load_senate_vote_shares("data/1976-2024-senate-state.csv", year=2024)
+    candidates = attach_vote_shares(candidates, vote_lookup)
+
     with GraphDatabase.driver(NEO4J_URI, auth=NEO4J_AUTH) as driver:
         driver.verify_connectivity()
         load_into_neo4j(driver, states, candidates)
