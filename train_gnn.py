@@ -6,15 +6,17 @@ import torch.nn.functional as F
 from torch_geometric.data import HeteroData
 from torch_geometric.nn import SAGEConv, to_hetero
 from neo4j import GraphDatabase
+from pathlib import Path
 from dotenv import load_dotenv
 
-load_dotenv()
+env_path = Path(__file__).resolve().parent / ".env"
+loaded = load_dotenv(dotenv_path=env_path, override=True)
 
 NEO4J_URI = os.getenv("NEO4J_URI", "bolt://localhost:7687")
-NEO4J_USER = os.getenv("NEO4J_USER", "neo4j")
+NEO4J_USER = os.getenv("NEO4J_USERNAME") or os.getenv("NEO4J_USER", "neo4j")
 NEO4J_PASSWORD = os.getenv("NEO4J_PASSWORD", "password")
 
-
+print(f"DEBUG -> .env found: {loaded} | URI: {NEO4J_URI} | USER: {NEO4J_USER} | PW_SET: {NEO4J_PASSWORD != 'password'}")
 # 1. Load Graph from Neo4j
 def load_graph_from_neo4j():
     driver = GraphDatabase.driver(NEO4J_URI, auth=(NEO4J_USER, NEO4J_PASSWORD))

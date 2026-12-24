@@ -35,11 +35,21 @@ st.set_page_config(page_title="Election Night GNN", layout="wide")
 
 
 @st.cache_resource
+@st.cache_resource
 def load_assets():
     """Load Neo4j graph, metadata, and trained GNN weights once."""
+    from pathlib import Path
+    from dotenv import load_dotenv
     from torch_geometric.data import HeteroData
 
-    driver = GraphDatabase.driver(NEO4J_URI, auth=(NEO4J_USER, NEO4J_PASSWORD))
+    env_path = Path(__file__).resolve().parent / ".env"
+    load_dotenv(dotenv_path=env_path, override=True)
+
+    uri = os.getenv("NEO4J_URI")
+    user = os.getenv("NEO4J_USERNAME") or os.getenv("NEO4J_USER", "neo4j")
+    password = os.getenv("NEO4J_PASSWORD")
+
+    driver = GraphDatabase.driver(uri, auth=(user, password))
     with driver.session() as session:
         pols = session.run("""
             MATCH (p:Politician)
@@ -116,8 +126,7 @@ def load_assets():
     model.load_state_dict(checkpoint["model_state_dict"])
     model.eval()
 
-    return model, data, pols, dists, pd.DataFrame(edges)
-
+    return model, data, pols, dists, pd.DataFrame(edges) 
 
 def predict_candidate(model, data, pol_idx, party_flag, dist_indices, total_money):
     """Run GNN inference for either a known politician or a brand-new custom candidate."""
